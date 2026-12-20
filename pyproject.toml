@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "billingguard-audit"
+version = "0.1.0"
+description = "Local read-only Stripe billing drift audits"
+readme = "README.md"
+license = "MIT"
+authors = [{name = "Algomix Inc.", email = "support@algomix.jp"}]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["stripe", "billing", "saas", "reconciliation", "audit", "entitlements", "cli"]
+classifiers = [
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://billingguard.algomixai.com/"
+Documentation = "https://billingguard.algomixai.com/support"
+Support = "https://billingguard.algomixai.com/support"
+
+[project.scripts]
+billingguard-audit = "billingguard.cli:main"
+
+[tool.setuptools]
+packages = ["billingguard"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+billingguard = ["templates/*"]

@@ -1,0 +1,46 @@
+name: Release BillingGuard Audit to PyPI
+
+on:
+  push:
+    tags: ['v*']
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist offline
+        run: python scripts/package_billingguard_cli.py --output-dir dist
+
+      - name: Install the wheel without network access
+        run: |
+          python -m venv .release-venv
+          .release-venv/bin/python -m pip install --no-index --no-deps dist/*.whl
+
+      - name: Smoke test the installed CLI
+        run: |
+          set +e
+          .release-venv/bin/billingguard-audit --demo --fail-on-drift
+          status=$?
+          set -e
+          test "$status" -eq 2
+
+      - name: Publish with PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
