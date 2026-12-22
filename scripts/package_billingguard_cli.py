@@ -12,8 +12,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 NAME = "billingguard-audit"
-VERSION = "0.1.0"
-DIST_INFO = "billingguard_audit-0.1.0.dist-info"
+VERSION = "0.1.1"
+DIST_INFO = "billingguard_audit-0.1.1.dist-info"
 MODULES = ("__init__.py", "models.py", "reconciler.py", "stripe_client.py", "cli.py")
 TEMPLATES = (
     "supabase_entitlements.sql",
@@ -42,7 +42,7 @@ def _metadata(readme: bytes) -> bytes:
     metadata = [
         "Metadata-Version: 2.1",
         "Name: billingguard-audit",
-        "Version: 0.1.0",
+        "Version: 0.1.1",
         "Summary: Local read-only Stripe billing drift audits",
         "Author: Algomix Inc.",
         "Author-email: support@algomix.jp",
@@ -53,6 +53,8 @@ def _metadata(readme: bytes) -> bytes:
         "Project-URL: Homepage, https://billingguard.algomixai.com/",
         "Project-URL: Documentation, https://billingguard.algomixai.com/support",
         "Project-URL: Support, https://billingguard.algomixai.com/support",
+        "Project-URL: Repository, https://github.com/algomix-ai/billingguard-audit",
+        "Project-URL: Issues, https://github.com/algomix-ai/billingguard-audit/issues",
     ]
     metadata.extend(f"Classifier: {classifier}" for classifier in CLASSIFIERS)
     return (
@@ -147,8 +149,8 @@ def _write_sdist(path: Path, files: dict[str, bytes]) -> None:
 def build(output_dir: Path, root: Path | None = None) -> tuple[Path, Path]:
     root = root or Path(__file__).resolve().parents[1]
     output_dir.mkdir(parents=True, exist_ok=True)
-    wheel_path = output_dir / "billingguard_audit-0.1.0-py3-none-any.whl"
-    sdist_path = output_dir / "billingguard_audit-0.1.0.tar.gz"
+    wheel_path = output_dir / "billingguard_audit-0.1.1-py3-none-any.whl"
+    sdist_path = output_dir / "billingguard_audit-0.1.1.tar.gz"
     _write_wheel(wheel_path, _wheel_files(root))
     _write_sdist(sdist_path, _sdist_files(root))
     return wheel_path, sdist_path

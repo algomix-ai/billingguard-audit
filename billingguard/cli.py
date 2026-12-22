@@ -4,14 +4,50 @@ import argparse
 import csv
 import json
 import os
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
-from .models import AppEntitlementRecord, billing_fields, identifier
+from .models import AppEntitlementRecord, billing_fields, identifier, price_identifier
 from .reconciler import reconcile_billing
-from .stripe_client import StripeCLIClient, StripeClient, StripeError
+from .stripe_client import BROAD_KEY_WARNING, SANDBOX_WARNING, StripeCLIClient, StripeClient, StripeError
+
+_MODES = {
+    "demo": ("DEMO (synthetic data)", "DEMO（合成データ）"),
+    "snapshot": ("SNAPSHOT (local file)", "SNAPSHOT（ローカルファイル）"),
+    "live": ("LIVE", "LIVE（本番モード）"),
+    "sandbox": ("SANDBOX (Stripe CLI test mode)", "SANDBOX（Stripe CLI テストモード）"),
+    "test": ("TEST (Stripe test-mode key)", "TEST（Stripe テストモードのキー）"),
+}
+_JA_WARNINGS = {
+    BROAD_KEY_WARNING: "権限の広い Stripe キー（sk_）です。読み取り専用の制限付きキー（rk_test_ または rk_live_）を使ってください。",
+    SANDBOX_WARNING: "Stripe CLI は SANDBOX（テスト）モードで実行中のため、本番の契約は監査されていません。"
+                     "本番モードを監査するには --live を指定してください。",
+}
+
+
+class InputError(ValueError):
+    """Safe diagnostic: names a row and field, never echoes a raw cell value."""
+
+    def __init__(self, en, ja):
+        super().__init__(en)
+        self.ja = ja
+
+
+def _reason(error):
+    # Model errors are fixed phrases or "Invalid <field>"; anything else is withheld.
+    message = str(error)
+    return message if re.fullmatch(r"(?:Invalid|Expected) [A-Za-z_ -]{1,60}", message) else "Invalid value"
+
+
+def _entitlement(row, en_where, ja_where):
+    try:
+        return AppEntitlementRecord.from_dict(row)
+    except (ValueError, TypeError, AttributeError) as error:
+        reason = _reason(error) if not isinstance(error, AttributeError) else "Expected an object"
+        raise InputError(f"--app-state {en_where}: {reason}.", f"--app-state の{ja_where}: {reason}。") from None
 
 
 class _Parser(argparse.ArgumentParser):
@@ -32,6 +68,8 @@ Stripe snapshots contain subscriptions, webhook_endpoints, prices and coupons ar
 Supply Stripe list objects or flat subscriptions with subscription_id, customer_id,
 status, price_id, quantity, unit_amount, currency and interval. Mark free prices
 with is_free=true or map their IDs to "free".
+Price IDs may be price_..., legacy plan_... or custom plan IDs ([A-Za-z0-9_.-]).
+--stripe-cli audits the CLI's SANDBOX (test) mode unless --live is given. Reports always state the mode.
 For webhook correlation supply failed_deliveries and total_deliveries in the snapshot.
 Stripe's endpoint list does not include delivery counts. Amounts use Stripe minor units.
 Exit codes are 0 for success, 1 for input or transport errors, 2 for FAIL with --fail-on-drift.""",
@@ -41,9 +79,12 @@ Exit codes are 0 for success, 1 for input or transport errors, 2 for FAIL with -
     source.add_argument("--stripe-snapshot", type=Path, metavar="JSON")
     source.add_argument("--stripe-key-env", metavar="ENV_NAME", help="Use a read-only rk_test_ or rk_live_ key")
     source.add_argument("--stripe-cli", action="store_true", help="Use the local authenticated Stripe CLI")
+    parser.add_argument("--live", action="store_true",
+                        help="With --stripe-cli, audit live mode (the Stripe CLI defaults to sandbox/test mode)")
     parser.add_argument("--app-state", type=Path, metavar="JSON_OR_CSV",
                         help="Include application entitlements to check access drift")
-    parser.add_argument("--price-map", type=Path, metavar="JSON", help='e.g. {"price_pro":"pro","price_basic":"free"}')
+    parser.add_argument("--price-map", type=Path, metavar="JSON",
+                        help='e.g. {"price_pro":"pro","plan_LegacyGold":"gold","price_basic":"free"}')
     parser.add_argument("--locale", choices=("en", "ja"), default="en")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--fail-on-drift", action="store_true")
@@ -56,7 +97,8 @@ def _demo():
     for i in range(1000):
         customer = f"cus_demo{i:04d}"
         subscriptions.append(dict(
-            id=f"sub_demo{i:04d}", customer=customer, status="unpaid" if i == 0 else "active",
+            id=f"sub_demo{i:04d}", customer=customer,
+            status={0: "unpaid", 3: "past_due"}.get(i, "active"),
             price_id="price_pro", unit_amount=2400, currency="usd", quantity=1,
         ))
         apps.append(dict(customer_id=customer, status="inactive" if i == 1 else "active",
@@ -87,14 +129,23 @@ def _apps(path):
     if path.suffix.lower() == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
-            fields = set(reader.fieldnames or ())
-            if "status" not in fields or not fields.intersection(("customer", "customer_id", "stripe_customer_id")):
-                raise ValueError("Invalid CSV headers")
-            return [AppEntitlementRecord.from_dict(row) for row in reader]
+            try:
+                fields = set(reader.fieldnames or ())
+                if "status" not in fields or not fields.intersection(("customer", "customer_id", "stripe_customer_id")):
+                    raise InputError(
+                        "--app-state CSV row 1 (header): requires status and customer_id columns.",
+                        "--app-state CSV の1行目（ヘッダー）: status と customer_id 列が必要です。",
+                    )
+                # line_num is the 1-indexed file row (header = row 1), as shown in spreadsheets.
+                return [_entitlement(row, f"CSV row {reader.line_num}", f"CSV {reader.line_num}行目")
+                        for row in reader]
+            except csv.Error:
+                raise InputError(f"--app-state CSV row {reader.line_num}: malformed CSV.",
+                                 f"--app-state CSV の{reader.line_num}行目: CSV の形式が不正です。") from None
     data = _read(path)
     if isinstance(data, dict):
         data = data.get("entitlements", data.get("app_entitlements", data))
-    return [AppEntitlementRecord.from_dict(row) for row in _rows(data)]
+    return [_entitlement(row, f"entry {n}", f"{n}件目") for n, row in enumerate(_rows(data), 1)]
 
 
 def _snapshot(path):
@@ -118,7 +169,8 @@ def _money(currency, amount):
     return f"{currency.upper()} {whole:,}.{remainder:0{digits}d}"
 
 
-def _print_text(report, ja, warnings):
+def _print_text(report, ja, warnings, mode):
+    print("モード:" if ja else "Mode:", _MODES[mode][ja])
     for warning in warnings:
         print(warning)
     print(report.summary_ja if ja else report.summary_en)
@@ -143,9 +195,12 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.demo and (args.app_state or args.price_map):
         parser.error("Incompatible demo input")
+    if args.live and not args.stripe_cli:
+        parser.error("--live requires --stripe-cli")
     start = perf_counter()
     warnings = []
     ja = args.locale == "ja"
+    mode = "demo" if args.demo else "snapshot" if args.stripe_snapshot else None
     try:
         if args.demo:
             inputs = _demo()
@@ -154,12 +209,17 @@ def main(argv=None) -> int:
             mapping = {}
             if args.price_map:
                 with args.price_map.open(encoding="utf-8-sig") as stream:
-                    mapping = {identifier(k, "price_"): identifier(v) for k, v in json.load(stream).items()}
+                    mapping = {price_identifier(k): identifier(v) for k, v in json.load(stream).items()}
             if args.stripe_snapshot:
                 inputs = _snapshot(args.stripe_snapshot)
             else:
-                client = StripeCLIClient() if args.stripe_cli else StripeClient(os.environ.get(args.stripe_key_env, ""))
-                warnings.extend(client.warnings)
+                if args.stripe_cli:
+                    client = StripeCLIClient(live=args.live)
+                    mode = "live" if args.live else "sandbox"
+                else:
+                    client = StripeClient(os.environ.get(args.stripe_key_env, ""))
+                    mode = "live" if client.mode == "live" else "test"
+                warnings.extend(_JA_WARNINGS.get(w, w) if ja else w for w in client.warnings)
                 inputs = client.snapshot()
                 warnings.append(
                     "Stripe の一覧には配信統計がないため、失敗率とサイレント障害の相関は未判定です。"
@@ -175,15 +235,18 @@ def main(argv=None) -> int:
     except StripeError as error:
         print(error, file=sys.stderr)
         return 1
+    except InputError as error:
+        print(error.ja if ja else error, file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error, RecursionError):
         print("入力ファイルと請求項目を確認してください。" if ja else
               "Check input files and billing fields. See --help.", file=sys.stderr)
         return 1
     report = replace(report, elapsed_ms=round((perf_counter() - start) * 1000, 3))
     if args.format == "json":
-        print(json.dumps(dict(report.to_dict(), warnings=warnings), ensure_ascii=False, indent=2))
+        print(json.dumps(dict(report.to_dict(), mode=mode, warnings=warnings), ensure_ascii=False, indent=2))
     else:
-        _print_text(report, ja, warnings)
+        _print_text(report, ja, warnings, mode)
     return 2 if args.fail_on_drift and report.status == "FAIL" else 0
 
 

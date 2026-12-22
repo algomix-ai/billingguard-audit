@@ -5,21 +5,49 @@ on:
     - cron: "17 2 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   billingguard:
     runs-on: ubuntu-latest
     steps:
+      # Checkout is only needed if your export script lives in this repository.
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install BillingGuard
         run: python -m pip install billingguard-audit
+      # NEVER commit entitlements.json to git. Export it at runtime from your
+      # own database or API into $RUNNER_TEMP, which is discarded after the job.
+      - name: Export app entitlements (replace this placeholder)
+        env:
+          ENTITLEMENTS_EXPORT_URL: ${{ secrets.ENTITLEMENTS_EXPORT_URL }}
+        run: |
+          # Example: curl -fsS "$ENTITLEMENTS_EXPORT_URL" -o "$RUNNER_TEMP/entitlements.json"
+          # Or run the bundled postgres/supabase SQL or Prisma export template here.
+          echo "Replace this step with your entitlements export." >&2
+          exit 1
       - name: Run drift check
         env:
           STRIPE_READONLY_KEY: ${{ secrets.STRIPE_READONLY_KEY }}
-        run: >-
-          billingguard-audit
-          --stripe-key-env STRIPE_READONLY_KEY
-          --app-state entitlements.json
-          --fail-on-drift
+        run: |
+          set +e
+          billingguard-audit \
+            --stripe-key-env STRIPE_READONLY_KEY \
+            --app-state "$RUNNER_TEMP/entitlements.json" \
+            --format json \
+            --fail-on-drift > "$RUNNER_TEMP/billingguard-report.json"
+          code=$?
+          set -e
+          # Print only the aggregate summary. The full report contains cus_/sub_
+          # billing IDs and must not be dumped into shared CI logs.
+          python - "$RUNNER_TEMP/billingguard-report.json" <<'PY' || true
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as report:
+              data = json.load(report)
+          keys = ("status", "category_counts", "estimated_monthly_leak_by_currency", "mode")
+          print(json.dumps({key: data.get(key) for key in keys}, indent=2))
+          PY
+          exit "$code"

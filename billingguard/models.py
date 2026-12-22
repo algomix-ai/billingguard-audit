@@ -42,6 +42,14 @@ def identifier(value, prefix: str = "") -> str:
     return value
 
 
+def price_identifier(value) -> str:
+    """Stripe price IDs plus legacy plan_... and custom plan IDs (e.g. gold-monthly)."""
+    identifier(value)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", value):
+        raise ValueError("Invalid billing identifier")
+    return value
+
+
 def _number(value, default=None):
     if value is None or value == "":
         return default
@@ -67,16 +75,24 @@ def _customer(row):
     return _object_id(row.get("customer_id") or row.get("stripe_customer_id") or row.get("customer"))
 
 
+def _field(name, check, *args):
+    """Name the failing field without ever echoing its value."""
+    try:
+        return check(*args)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid {name}") from None
+
+
 def _check_access(record, choices):
-    identifier(record.customer_id, "cus_")
+    _field("customer_id", identifier, record.customer_id, "cus_")
     if record.subscription_id != "":
-        identifier(record.subscription_id, "sub_")
+        _field("subscription_id", identifier, record.subscription_id, "sub_")
     if record.price_id != "":
-        identifier(record.price_id, "price_")
+        _field("price_id", price_identifier, record.price_id)
     if record.plan_key != "":
-        identifier(record.plan_key)
+        _field("plan_key", identifier, record.plan_key)
     if record.status not in choices:
-        raise ValueError("Invalid billing status")
+        raise ValueError("Invalid status")
 
 
 def _check_terms(record):
@@ -163,11 +179,11 @@ class AppEntitlementRecord:
     is_paid: bool = True
 
     def __post_init__(self):
-        _check_access(self, ("active", "free", "inactive", "canceled", "disabled", "trialing"))
+        _check_access(self, ("active", "free", "inactive", "canceled", "disabled", "trialing", "past_due"))
         if self.seats is not None:
-            _check_count(self.seats)
+            _field("seats", _check_count, self.seats)
         if type(self.is_paid) is not bool:
-            raise ValueError("Invalid paid flag")
+            raise ValueError("Invalid is_paid")
 
     @classmethod
     def from_dict(cls, row):
@@ -177,7 +193,7 @@ class AppEntitlementRecord:
             seats=_number(row.get("seats", row.get("quantity"))),
             price_id=row.get("price_id") or "",
             subscription_id=row.get("subscription_id") or "",
-            is_paid=_flag(row.get("is_paid", True)),
+            is_paid=_field("is_paid", _flag, row.get("is_paid", True)),
         )
 
 
@@ -221,7 +237,7 @@ class StripePriceRecord:
     is_free: bool = False
 
     def __post_init__(self):
-        identifier(self.price_id, "price_")
+        price_identifier(self.price_id)
         _check_terms(self)
         if type(self.active) is not bool or type(self.is_free) is not bool:
             raise ValueError("Invalid price flags")

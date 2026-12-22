@@ -19,6 +19,12 @@ class StripeError(RuntimeError):
     """Safe to display. Never include a request, response body or exception text."""
 
 
+READ_PERMISSIONS = "Subscriptions: Read, Prices: Read, Coupons: Read, Webhook Endpoints: Read"
+BROAD_KEY_WARNING = "Broad Stripe key (sk_). Use a read-only restricted key (rk_test_ or rk_live_)."
+SANDBOX_WARNING = ("Stripe CLI is running in SANDBOX (test) mode; live subscriptions are not audited. "
+                   "Pass --live for a live-mode audit.")
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -29,9 +35,11 @@ class StripeClient:
         if not re.fullmatch(r"(?:rk|sk)_(?:test|live)_[A-Za-z0-9_]+", api_key or ""):
             raise StripeError("Expected a Stripe key. Use a read-only restricted key.")
         self._key = api_key
+        # Only the mode is derived from the key; the key itself is never reported.
+        self.mode = "live" if "_live_" in api_key[:8] else "test"
         self.warnings = []
         if api_key.startswith("sk_"):
-            self.warnings.append("Broad Stripe key (sk_). Use a read-only restricted key (rk_test_ or rk_live_).")
+            self.warnings.append(BROAD_KEY_WARNING)
         self._open = opener or build_opener(_NoRedirect()).open
         self._sleep = sleep
 
@@ -45,8 +53,13 @@ class StripeClient:
                     return json.loads(response.read(), object_hook=billing_fields)
             except HTTPError as error:
                 error.close()
+                if error.code == 403:
+                    raise StripeError(
+                        f"Stripe GET /v1/{resource} was denied (HTTP 403). Grant the restricted key "
+                        f"read-only permissions: {READ_PERMISSIONS}."
+                    ) from None
                 if error.code != 429 or attempt == 3:
-                    raise StripeError(f"Stripe GET failed (HTTP {error.code}).") from None
+                    raise StripeError(f"Stripe GET /v1/{resource} failed (HTTP {int(error.code)}).") from None
                 retry = (error.headers or {}).get("Retry-After", "")
                 delay = int(retry) if retry.isdigit() else 0
             except (OSError, HTTPException, ValueError, RecursionError):
@@ -97,13 +110,18 @@ class StripeClient:
 class StripeCLIClient:
     """Read-only Stripe CLI client for a locally authenticated CLI session."""
 
-    def __init__(self, *, cli_bin="stripe", runner=None):
+    def __init__(self, *, cli_bin="stripe", runner=None, live: bool = False):
         self._cli_bin = cli_bin
         self._run = runner or subprocess.run
+        self._live = bool(live)
+        self.mode = "live" if self._live else "sandbox"
         self.warnings = []
+        if not self._live:
+            self.warnings.append(SANDBOX_WARNING)
 
     def _page(self, resource, params):
-        command = [self._cli_bin, "get", f"/v1/{resource}", "-d", "limit=100"]
+        command = [self._cli_bin, "get", f"/v1/{resource}", *(("--live",) if self._live else ()),
+                   "-d", "limit=100"]
         for key, value in params.items():
             command.extend(("-d", f"{key}={value}"))
         try:
@@ -115,7 +133,8 @@ class StripeCLIClient:
         except Exception:
             raise StripeError("Stripe CLI request failed.") from None
         if getattr(result, "returncode", 1) != 0:
-            raise StripeError("Stripe CLI request failed.")
+            # stderr/stdout may hold account details or tokens: never echo them.
+            raise StripeError(f"Stripe CLI GET /v1/{resource} failed.")
         stdout = getattr(result, "stdout", "")
         if not isinstance(stdout, str):
             raise StripeError("Stripe CLI returned invalid JSON.")

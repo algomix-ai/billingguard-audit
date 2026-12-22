@@ -4,13 +4,14 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from billingguard import cli
-from billingguard.models import AppEntitlementRecord, StripeCouponRecord
+from billingguard.models import AppEntitlementRecord, StripeCouponRecord, StripePriceRecord, price_identifier
+from billingguard.reconciler import reconcile_billing
 from billingguard.stripe_client import StripeCLIClient, StripeClient
 
 
@@ -63,7 +64,80 @@ class BillingGuardAuditTests(unittest.TestCase):
         self.assertEqual(counts["UNPAID_ACTIVE_DRIFT"], 1)
         self.assertEqual(counts["PAID_INACTIVE_DRIFT"], 1)
         self.assertEqual(counts["PLAN_OR_SEAT_MISMATCH"], 1)
+        self.assertEqual(counts["PAST_DUE_GRACE_PERIOD"], 1)
         self.assertEqual(report["estimated_monthly_leak_by_currency"], {"usd": 7200})
+        self.assertEqual(report["mode"], "demo")
+
+    def test_legacy_and_custom_price_ids_with_past_due_grace(self):
+        for price_id in ("plan_LegacyGold", "gold-monthly", "price_123"):
+            self.assertEqual(StripePriceRecord(price_id, True, 100, "usd").price_id, price_id)
+        for unsafe in ("sk_live_example", "rk_test_example", "ops@example.invalid", "gold monthly", ""):
+            with self.assertRaises(ValueError):
+                price_identifier(unsafe)
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot, app, mapping = (Path(directory) / name for name in ("stripe.json", "app.json", "map.json"))
+            snapshot.write_text(json.dumps({
+                "subscriptions": [
+                    {"id": "sub_1", "customer": "cus_1", "status": "active", "price_id": "plan_LegacyGold"},
+                    {"id": "sub_2", "customer": "cus_2", "status": "active", "price_id": "gold-monthly"},
+                    {"id": "sub_3", "customer": "cus_3", "status": "past_due", "price_id": "price_123",
+                     "unit_amount": 900, "currency": "usd"},
+                ],
+                "prices": [{"id": "plan_LegacyGold", "unit_amount": 900, "currency": "usd"},
+                           {"id": "gold-monthly", "unit_amount": 900, "currency": "usd"}],
+            }), encoding="utf-8")
+            mapping.write_text('{"plan_LegacyGold": "gold", "gold-monthly": "gold", "price_123": "gold"}',
+                               encoding="utf-8")
+            app.write_text(json.dumps([
+                {"customer_id": "cus_1", "status": "active", "plan_key": "gold", "price_id": "plan_LegacyGold"},
+                {"customer_id": "cus_2", "status": "active", "plan_key": "gold", "price_id": "gold-monthly"},
+                {"customer_id": "cus_3", "status": "active", "plan_key": "gold"},
+            ]), encoding="utf-8")
+            report = self.audit("--stripe-snapshot", str(snapshot), "--price-map", str(mapping),
+                                "--app-state", str(app), "--fail-on-drift")
+        self.assertEqual((report["status"], report["mode"]), ("WARN", "snapshot"))
+        self.assertEqual([f["category"] for f in report["findings"]], ["PAST_DUE_GRACE_PERIOD"])
+        self.assertEqual(report["estimated_monthly_leak_by_currency"], {})
+
+    def test_past_due_grace_covers_only_the_matching_plan_and_paid_seats(self):
+        addon = dict(id="sub_addon", customer="cus_1", status="past_due", price_id="price_addon",
+                     unit_amount=500, currency="usd")
+        canceled = dict(id="sub_pro", customer="cus_1", status="canceled", price_id="price_pro",
+                        unit_amount=1000, currency="usd")
+        pro = dict(canceled, status="past_due")
+        app = dict(customer_id="cus_1", status="active", plan_key="pro")
+        mapping = {"price_pro": "pro"}
+        unpaid = [("UNPAID_ACTIVE_DRIFT", "CRITICAL", "sub_pro", 1000)]
+        grace = ("PAST_DUE_GRACE_PERIOD", "MEDIUM", "sub_pro", 0)
+        for name, subscriptions, entitlement, prices, expected in (
+            ("unmapped add-on", [addon, canceled], app, mapping, unpaid),
+            ("mapped add-on", [addon, canceled], app, dict(mapping, price_addon="addon"), unpaid),
+            ("explicit price", [addon, canceled], dict(app, plan_key="", price_id="price_pro"), {}, unpaid),
+            ("add-on beside past_due plan", [addon, pro], app, mapping, [grace]),
+            ("extra seats", [pro], dict(app, seats=100), mapping,
+             [grace, ("PLAN_OR_SEAT_MISMATCH", "HIGH", "sub_pro", 99000)]),
+            ("unused seats", [dict(pro, quantity=3)], dict(app, seats=1), mapping,
+             [grace, ("PLAN_OR_SEAT_MISMATCH", "MEDIUM", "sub_pro", 0)]),
+        ):
+            with self.subTest(name):
+                report = reconcile_billing(subscriptions, [entitlement], price_to_plan=prices)
+                self.assertEqual([(f.category, f.severity, f.subscription_id, f.estimated_monthly_leak_cents)
+                                  for f in report.findings], expected)
+                failed = any(severity in ("HIGH", "CRITICAL") for _, severity, _, _ in expected)
+                self.assertEqual(report.status, "FAIL" if failed else "WARN")
+
+    def test_csv_errors_name_row_and_field_without_echoing_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot, app = Path(directory) / "stripe.json", Path(directory) / "app.csv"
+            snapshot.write_text('{"subscriptions": []}', encoding="utf-8")
+            app.write_text("customer_id,status,seats\ncus_1,active,1\ncus_2,active,ops@example.invalid\n",
+                           encoding="utf-8")
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                status = cli.main(["--stripe-snapshot", str(snapshot), "--app-state", str(app)])
+        self.assertEqual(status, 1)
+        self.assertIn("row 3", errors.getvalue())
+        self.assertIn("seats", errors.getvalue())
+        self.assertNotIn("ops@", errors.getvalue())
 
     def test_clients_only_get_stripe_lists(self):
         paths = ["/v1/subscriptions", "/v1/webhook_endpoints", "/v1/prices", "/v1/coupons"]

@@ -10,6 +10,7 @@ from .models import (
 
 UNPAID = "UNPAID_ACTIVE_DRIFT"
 LOCKED = "PAID_INACTIVE_DRIFT"
+PAST_DUE = "PAST_DUE_GRACE_PERIOD"
 MISMATCH = "PLAN_OR_SEAT_MISMATCH"
 WEBHOOK = "WEBHOOK_HEALTH_ISSUE"
 PRICING = "PRICING_OR_COUPON_HAZARD"
@@ -43,9 +44,26 @@ def _match(pool, app, price_to_plan):
     return min(candidates, key=rank, default=None)
 
 
+def _covers(sub, app, price_to_plan):
+    """Whether a past_due subscription is for the entitlement's own price and plan."""
+    if app.price_id and sub.price_id != app.price_id:
+        return False
+    if app.plan_key:
+        plan = price_to_plan.get(sub.price_id, sub.plan_key)
+        if plan:
+            return plan == app.plan_key
+        # The map lists this plan's prices, so an unmapped price is something else.
+        if sub.price_id and app.plan_key in price_to_plan.values():
+            return False
+    return True
+
+
 def _access_findings(subscriptions, entitlements, price_to_plan, prices):
     # status=all also includes historical subscriptions. Match live ones first,
     # reserving explicit subscription/price links before customer-only matches.
+    # past_due subscriptions are in Stripe's retry/dunning window: a grace period,
+    # never revenue leakage and never a revocation prompt. The grace covers only
+    # the entitlement's own plan and paid seats, not unrelated add-ons or extra seats.
     by_customer = defaultdict(list)
     apps = defaultdict(list)
     by_plan = defaultdict(list)
@@ -55,19 +73,43 @@ def _access_findings(subscriptions, entitlements, price_to_plan, prices):
     for sub in subscriptions:
         by_customer[sub.customer_id].append(sub)
     for app in entitlements:
-        if app.status in ("active", "trialing") and app.is_paid and app.plan_key.lower() != "free":
+        if app.status in ("active", "trialing", "past_due") and app.is_paid and app.plan_key.lower() != "free":
             apps[app.customer_id].append(app)
 
+    def order(sub):
+        return sub.subscription_id, sub.price_id
+
     for customer in sorted(by_customer.keys() | apps.keys()):
-        live, history = [], []
+        live, past_due, history = [], [], []
         for sub in by_customer[customer]:
-            (live if sub.status in ("active", "trialing") else history).append(sub)
-        live.sort(key=lambda s: (s.subscription_id, s.price_id))
+            if sub.status in ("active", "trialing"):
+                live.append(sub)
+            elif sub.status == "past_due":
+                past_due.append(sub)
+            else:
+                history.append(sub)
+        live.sort(key=order)
+        past_due.sort(key=order)
         for app in sorted(apps[customer], key=lambda a: (
             not a.subscription_id, not a.price_id, not a.plan_key, a.subscription_id,
             a.price_id, a.plan_key, a.seats is None, a.seats
         )):
             sub = _match(live, app, price_to_plan)
+            if sub is not None:
+                live.remove(sub)
+            else:
+                sub = _match([s for s in past_due if _covers(s, app, price_to_plan)], app, price_to_plan)
+                if sub is not None:
+                    past_due.remove(sub)
+                    yield DriftFinding(
+                        PAST_DUE, "MEDIUM",
+                        "Subscription is past_due (payment retry / dunning in progress).",
+                        "契約は past_due（決済の再試行・督促中）です。",
+                        "Monitor Stripe payment retries and dunning status before revoking access.",
+                        "即時停止せず、Stripe の自動再試行と督促状況を確認してください。",
+                        customer_id=customer, subscription_id=sub.subscription_id,
+                        price_id=sub.price_id, estimated_monthly_leak_cents=0,
+                    )
             if sub is None:
                 past = _match(history, app, price_to_plan)
                 price_id = app.price_id or (past.price_id if past else "")
@@ -90,7 +132,6 @@ def _access_findings(subscriptions, entitlements, price_to_plan, prices):
                 )
                 continue
 
-            live.remove(sub)
             plan = price_to_plan.get(sub.price_id, sub.plan_key)
             wrong_plan = ((app.price_id and sub.price_id and app.price_id != sub.price_id)
                           or (plan and app.plan_key and plan != app.plan_key))
@@ -202,7 +243,7 @@ def reconcile_billing(subscriptions, app_entitlements=None, webhooks=(), prices=
     free = set(free_price_ids) | {key for key, value in mapping.items() if value == "free"}
     findings.extend(_pricing_findings(prices, coupons, free))
 
-    counts = dict.fromkeys((UNPAID, LOCKED, MISMATCH, WEBHOOK, PRICING), 0)
+    counts = dict.fromkeys((UNPAID, LOCKED, PAST_DUE, MISMATCH, WEBHOOK, PRICING), 0)
     leaks = defaultdict(int)
     status = "WARN" if findings else "PASS"
     for finding in findings:

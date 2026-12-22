@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "billingguard-audit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local read-only Stripe billing drift audits"
 readme = "README.md"
 license = "MIT"
@@ -23,10 +23,10 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://billingguard.algomixai.com/"
-Repository = "https://github.com/algomix-ai/billingguard-audit"
-Issues = "https://github.com/algomix-ai/billingguard-audit/issues"
 Documentation = "https://billingguard.algomixai.com/support"
 Support = "https://billingguard.algomixai.com/support"
+Repository = "https://github.com/algomix-ai/billingguard-audit"
+Issues = "https://github.com/algomix-ai/billingguard-audit/issues"
 
 [project.scripts]
 billingguard-audit = "billingguard.cli:main"
