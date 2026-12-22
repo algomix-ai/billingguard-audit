@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 REQUIRED_EVENTS = (
@@ -32,7 +33,8 @@ def _object_id(value):
 
 
 def identifier(value, prefix: str = "") -> str:
-    if not isinstance(value, str) or re.search(r"(?:sk|rk)_(?:test|live)_", value):
+    # API keys and webhook signing secrets are never IDs, and must not reach a report.
+    if not isinstance(value, str) or re.search(r"(?:sk|rk)_(?:test|live)_|whsec_", value):
         raise ValueError("Invalid billing identifier")
     if prefix:
         if not re.fullmatch(re.escape(prefix) + r"[a-zA-Z0-9_.-]+", value):
@@ -43,9 +45,13 @@ def identifier(value, prefix: str = "") -> str:
 
 
 def price_identifier(value) -> str:
-    """Stripe price IDs plus legacy plan_... and custom plan IDs (e.g. gold-monthly)."""
-    identifier(value)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", value):
+    """Stripe price IDs, legacy plan_... and custom plan IDs (e.g. gold/2024, ゴールド月額).
+
+    Any printable text up to 255 characters, except API keys, webhook signing secrets and email-like values.
+    """
+    # The ideographic space is ordinary Japanese text, but str.isprintable() rejects it.
+    identifier(value.replace("\u3000", " ") if isinstance(value, str) else value)
+    if re.search("[@\uff20]", value):
         raise ValueError("Invalid billing identifier")
     return value
 
@@ -128,12 +134,18 @@ class StripeSubscriptionRecord:
     interval: str = "month"
     interval_count: int = 1
     plan_key: str = ""
+    # Stripe's si_... ID when the input has one, else the position ("#1") in an item list, else "".
+    item_id: str = ""
+    # Item IDs and contents of the complete item list this record came from. Empty for a flat row.
+    item_list: tuple = ()
 
     def __post_init__(self):
         if not self.subscription_id:
             raise ValueError("Missing subscription ID")
         _check_access(self, ("active", "trialing", "past_due", "canceled", "unpaid",
                              "incomplete", "incomplete_expired", "paused"))
+        if self.item_id != "":
+            _field("item_id", identifier, self.item_id)
         _check_terms(self)
         _check_count(self.quantity)
 
@@ -152,20 +164,126 @@ class StripeSubscriptionRecord:
             price_id=_object_id(price) if price else "",
             quantity=_number(item.get("quantity", row.get("seats")), 1),
             plan_key=row.get("plan_key") or "",
+            item_id=_item_id(item),
             **_terms(details),
         )
 
 
+def _item_id(item):
+    # In a flat row, id is normally the subscription.
+    value = item.get("id")
+    return value if isinstance(value, str) and value.startswith("si_") else ""
+
+
 def subscription_records(rows):
+    """One record per subscription item. Exact repeats, as in overlapping exports, are dropped.
+
+    Records that disagree are all kept. settle_subscriptions resolves them.
+    """
+    seen = set()
     for row in rows:
         if isinstance(row, StripeSubscriptionRecord):
-            yield row
+            records = [row]
+        else:
+            items = row.get("items") or {}
+            if items.get("has_more"):
+                raise ValueError("Incomplete subscription item list")
+            records = [StripeSubscriptionRecord.from_dict(row, item) for item in items.get("data") or [row]]
+            if items.get("data"):
+                records.sort(key=lambda record: (_content(record), record.item_id))
+                # Equal items without an ID are separate items. The position keeps them apart.
+                records = list(dict.fromkeys(replace(record, item_id=record.item_id or f"#{n}")
+                                             for n, record in enumerate(records, 1)))
+                item_list = tuple((record.item_id, _content(record)) for record in records)
+                records = [replace(record, item_list=item_list) for record in records]
+        for record in records:
+            if record not in seen:
+                seen.add(record)
+                yield record
+
+
+def _content(record):
+    """What a record says about its item. Less access sorts first."""
+    return (
+        {"active": 2, "trialing": 2, "past_due": 1}.get(record.status, 0), record.quantity, record.status,
+        record.customer_id, record.price_id, record.plan_key, record.unit_amount is not None,
+        record.unit_amount or 0, record.currency, record.interval, record.interval_count,
+    )
+
+
+def _product(record):
+    return record.customer_id, record.price_id, record.plan_key
+
+
+def _copies(rows):
+    """The copies of one subscription, each as {item: {content: record}}.
+
+    Every item list is a copy. All flat rows together are one more.
+    """
+    lists, flat, item_ids = defaultdict(lambda: defaultdict(dict)), defaultdict(dict), {}
+    for record in rows:
+        if record.item_list:
+            lists[record.item_list][record.item_id][_content(record)] = record
+        elif record.item_id:
+            item_ids[_content(record)] = item_ids[record.price_id] = record.item_id
+    loose = [record for record in rows if not record.item_list]
+    # Without an ID and a price, nothing shows which item a row repeats.
+    vague = not all(record.item_id for record in loose) and not all(record.price_id for record in loose)
+    for record in loose:
+        # An export without item IDs describes the same items as one with them.
+        item = record.item_id or item_ids.get(_content(record)) or item_ids.get(record.price_id)
+        flat["#" if vague else item or "#" + record.price_id][_content(record)] = record
+    return [*lists.values(), *([flat] if flat else [])]
+
+
+def _agree(rows, copies):
+    contents = {tuple(sorted(content for versions in copy.values() for content in versions)) for copy in copies}
+    # Item IDs can only be compared between copies that have them.
+    named = {frozenset((item, *versions) for item, versions in copy.items())
+             for copy in copies if not any(item.startswith("#") for item in copy)}
+    return (len(contents) == 1 and len(named) < 2 and len({(row.status, row.customer_id) for row in rows}) == 1
+            and all(len(versions) == 1 for copy in copies for versions in copy.values()))
+
+
+def settle_subscriptions(records):
+    """One record per subscription item, and the sorted IDs of subscriptions whose records disagree.
+
+    Those get the least status of all their records. An item stays current only if every
+    copy has it with the same customer, price and plan, and gets its lowest quantity.
+    Any other item counts as ended. An amount that differs is unknown.
+    """
+    by_subscription = defaultdict(list)
+    for record in records:
+        by_subscription[record.subscription_id].append(record)
+    settled, conflicting = [], []
+    for subscription_id, rows in sorted(by_subscription.items()):
+        if len(rows) == 1:
+            settled += rows
             continue
-        items = row.get("items") or {}
-        if items.get("has_more"):
-            raise ValueError("Incomplete subscription item list")
-        for item in items.get("data") or [row]:
-            yield StripeSubscriptionRecord.from_dict(row, item)
+        rows.sort(key=lambda record: (_content(record), record.item_id))
+        copies = _copies(rows)
+        if _agree(rows, copies):
+            settled += [record for versions in copies[0].values() for record in versions.values()]
+            continue
+        conflicting.append(subscription_id)
+        status = rows[0].status if len({row.customer_id for row in rows}) == 1 else "canceled"
+        products = defaultdict(list)
+        for row in rows:
+            products[_product(row)].append(row)
+        counts = []  # per copy: how many items it has of each product
+        for copy in copies:
+            named = [{_product(record) for record in versions.values()} for versions in copy.values()]
+            counts.append(Counter(product for found in named if len(found) == 1 for product in found))
+        for product, same in products.items():
+            terms = {(row.unit_amount, row.currency, row.interval, row.interval_count)
+                     for row in same if row.unit_amount is not None and row.currency}
+            amount, currency, interval, interval_count = terms.pop() if len(terms) == 1 else (None, "", "month", 1)
+            record = replace(same[0], status=status, quantity=min(row.quantity for row in same), unit_amount=amount,
+                             currency=currency, interval=interval, interval_count=interval_count)
+            numbers = [count[product] for count in counts]
+            settled += [record] * min(numbers)
+            settled += [replace(record, status="canceled")] * (max(1, *numbers) - min(numbers))
+    return settled, conflicting
 
 
 @dataclass(frozen=True, slots=True)

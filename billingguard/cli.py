@@ -10,8 +10,10 @@ from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
-from .models import AppEntitlementRecord, billing_fields, identifier, price_identifier
-from .reconciler import reconcile_billing
+from .models import (
+    AppEntitlementRecord, billing_fields, identifier, price_identifier, settle_subscriptions, subscription_records,
+)
+from .reconciler import quoted, reconcile_billing
 from .stripe_client import BROAD_KEY_WARNING, SANDBOX_WARNING, StripeCLIClient, StripeClient, StripeError
 
 _MODES = {
@@ -68,7 +70,10 @@ Stripe snapshots contain subscriptions, webhook_endpoints, prices and coupons ar
 Supply Stripe list objects or flat subscriptions with subscription_id, customer_id,
 status, price_id, quantity, unit_amount, currency and interval. Mark free prices
 with is_free=true or map their IDs to "free".
-Price IDs may be price_..., legacy plan_... or custom plan IDs ([A-Za-z0-9_.-]).
+Price IDs may be price_..., legacy plan_... or custom plan IDs, including spaces,
+"/", ":" and Japanese. API keys, webhook signing secrets, control characters and "@" are rejected.
+Without --price-map or price_id, customers with several prices may be unverifiable.
+--price-map takes a JSON file or inline JSON such as '{"price_basic":"free"}'.
 --stripe-cli audits the CLI's SANDBOX (test) mode unless --live is given. Reports always state the mode.
 For webhook correlation supply failed_deliveries and total_deliveries in the snapshot.
 Stripe's endpoint list does not include delivery counts. Amounts use Stripe minor units.
@@ -83,8 +88,8 @@ Exit codes are 0 for success, 1 for input or transport errors, 2 for FAIL with -
                         help="With --stripe-cli, audit live mode (the Stripe CLI defaults to sandbox/test mode)")
     parser.add_argument("--app-state", type=Path, metavar="JSON_OR_CSV",
                         help="Include application entitlements to check access drift")
-    parser.add_argument("--price-map", type=Path, metavar="JSON",
-                        help='e.g. {"price_pro":"pro","plan_LegacyGold":"gold","price_basic":"free"}')
+    parser.add_argument("--price-map", metavar="JSON_OR_FILE",
+                        help='Inline JSON object or a JSON file, e.g. {"price_pro":"pro","plan_LegacyGold":"gold","price_basic":"free"}')
     parser.add_argument("--locale", choices=("en", "ja"), default="en")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--fail-on-drift", action="store_true")
@@ -115,6 +120,40 @@ def _demo():
 def _read(path):
     with path.open(encoding="utf-8-sig") as stream:
         return json.load(stream, object_hook=billing_fields)
+
+
+def _price_map(value):
+    """Read --price-map from an inline JSON object or a file, without echoing either in errors."""
+    try:
+        if value.lstrip().startswith("{") and not os.path.isfile(value):
+            data = json.loads(value)
+        else:
+            with open(value, encoding="utf-8-sig") as stream:
+                data = json.load(stream)
+    except OSError:
+        raise InputError(
+            "--price-map: neither a readable file nor an inline JSON object. "
+            """Pass a file path or quoted JSON such as '{"price_basic":"free"}'.""",
+            "--price-map: 読み取れるファイルでも JSON オブジェクトでもありません。"
+            """ファイルのパス、または '{"price_basic":"free"}' のように引用符で囲んだ JSON を指定してください。""",
+        ) from None
+    except (ValueError, RecursionError):
+        raise InputError(
+            """--price-map: invalid JSON. Quote inline JSON in the shell, e.g. '{"price_basic":"free"}'.""",
+            """--price-map: JSON の形式が不正です。直接指定する場合は '{"price_basic":"free"}' のように"""
+            "シェルの引用符で囲んでください。",
+        ) from None
+    if not isinstance(data, dict):
+        raise InputError("--price-map: expected a JSON object of price IDs and plan names.",
+                         "--price-map: 価格 ID とプラン名を対応付ける JSON オブジェクトを指定してください。")
+    mapping = {}
+    for n, (price_id, plan) in enumerate(data.items(), 1):
+        try:
+            mapping[price_identifier(price_id)] = identifier(plan)
+        except ValueError:
+            raise InputError(f"--price-map entry {n}: invalid price ID or plan name.",
+                             f"--price-map の{n}件目: 価格 ID またはプラン名が不正です。") from None
+    return mapping
 
 
 def _rows(value):
@@ -169,6 +208,16 @@ def _money(currency, amount):
     return f"{currency.upper()} {whole:,}.{remainder:0{digits}d}"
 
 
+def _print_json(data):
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        # A legacy console encoding cannot show the text. Escapes keep the JSON valid.
+        text = json.dumps(data, indent=2)
+    print(text)
+
+
 def _print_text(report, ja, warnings, mode):
     print("モード:" if ja else "Mode:", _MODES[mode][ja])
     for warning in warnings:
@@ -183,8 +232,10 @@ def _print_text(report, ja, warnings, mode):
     print("推定月間漏れ額" if ja else "Estimated monthly leak", amounts or "0")
     print("実行時間" if ja else "Elapsed", report.elapsed_ms, "ms")
     for finding in report.findings:
+        # Quote a price ID with spaces, quotation marks or other punctuation so it still reads as one field.
+        price_id = finding.price_id if re.fullmatch(r"[\w./:-]*", finding.price_id) else quoted(finding.price_id)
         print(f"[{finding.severity}] {finding.category}", *filter(None, (
-            finding.customer_id, finding.subscription_id, finding.price_id, finding.endpoint_id, finding.coupon_id,
+            finding.customer_id, finding.subscription_id, price_id, finding.endpoint_id, finding.coupon_id,
         )))
         print(" ", finding.description_ja if ja else finding.description_en)
         print(" ", finding.action_ja if ja else finding.action_en)
@@ -193,7 +244,7 @@ def _print_text(report, ja, warnings, mode):
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.demo and (args.app_state or args.price_map):
+    if args.demo and (args.app_state or args.price_map is not None):
         parser.error("Incompatible demo input")
     if args.live and not args.stripe_cli:
         parser.error("--live requires --stripe-cli")
@@ -206,10 +257,7 @@ def main(argv=None) -> int:
             inputs = _demo()
         else:
             apps = _apps(args.app_state) if args.app_state is not None else None
-            mapping = {}
-            if args.price_map:
-                with args.price_map.open(encoding="utf-8-sig") as stream:
-                    mapping = {price_identifier(k): identifier(v) for k, v in json.load(stream).items()}
+            mapping = _price_map(args.price_map) if args.price_map is not None else {}
             if args.stripe_snapshot:
                 inputs = _snapshot(args.stripe_snapshot)
             else:
@@ -230,7 +278,18 @@ def main(argv=None) -> int:
                     "--app-state が指定されていないため、アプリ権限のドリフト照合をスキップしました。"
                     if ja else "Skipped entitlement drift reconciliation because --app-state was not provided."
                 )
-            inputs.update(app_entitlements=apps, price_to_plan=mapping)
+            inputs.update(app_entitlements=apps, price_to_plan=mapping,
+                          subscriptions=list(subscription_records(inputs["subscriptions"])))
+            _, conflicting = settle_subscriptions(inputs["subscriptions"])
+            if conflicting:
+                more = len(conflicting) - 20
+                listed = ", ".join(conflicting[:20])
+                warnings.append(
+                    f"次の契約は記録が食い違っています: {listed}{f' ほか{more}件' if more > 0 else ''}。"
+                    "これらの契約の監査結果は不完全な可能性があります。Stripe のデータを1回で出力し直してください。" if ja else
+                    f"These subscriptions have conflicting records: {listed}{f' and {more} more' if more > 0 else ''}. "
+                    "The result for them may be incomplete. Export the Stripe data again in one run."
+                )
         report = reconcile_billing(**inputs)
     except StripeError as error:
         print(error, file=sys.stderr)
@@ -244,8 +303,11 @@ def main(argv=None) -> int:
         return 1
     report = replace(report, elapsed_ms=round((perf_counter() - start) * 1000, 3))
     if args.format == "json":
-        print(json.dumps(dict(report.to_dict(), mode=mode, warnings=warnings), ensure_ascii=False, indent=2))
+        _print_json(dict(report.to_dict(), mode=mode, warnings=warnings))
     else:
+        if hasattr(sys.stdout, "reconfigure"):
+            # Never lose the report to a price ID the console encoding cannot show.
+            sys.stdout.reconfigure(errors="backslashreplace")
         _print_text(report, ja, warnings, mode)
     return 2 if args.fail_on_drift and report.status == "FAIL" else 0
 

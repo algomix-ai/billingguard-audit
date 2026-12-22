@@ -45,8 +45,12 @@ checks. This also applies to `--stripe-snapshot` and `--stripe-key-env`.
 billingguard-audit --stripe-cli --live --app-state entitlements.json
 ```
 
-Supply a JSON array or CSV with `customer_id` and `status`. Add `plan_key` and
-`seats` to compare plans and quantities. An empty array means nobody has access.
+Supply a JSON array or CSV with `customer_id` and `status`. Add `plan_key` or
+`price_id`, and `seats`, to compare plans and quantities. An empty array means
+nobody has access.
+
+`--price-map` links price IDs to your plan names. It takes a JSON file or inline
+JSON, for example `--price-map '{"price_pro":"pro"}'`.
 
 Adapt the export templates in `billingguard/templates/` to your schema.
 Use `postgres_entitlements.sql` or `supabase_entitlements.sql` for CSV.
@@ -89,6 +93,26 @@ counted as revenue leakage and is not a prompt to revoke access. Unrelated
 plans/add-ons and unbilled seat overages still report `HIGH`/`CRITICAL`
 (`FAIL`).
 
+An explicit `subscription_id` link, the same `price_id` or the same mapped plan
+counts as a match. If the matched subscription has moved to a different price
+(for example monthly to yearly), a `PLAN_OR_SEAT_MISMATCH` (`HIGH`, `FAIL`) is
+reported next to the grace period.
+
+**How rows and subscriptions are paired**
+
+Each app row is paired with at most one current subscription item, choosing the
+pairing with the most exact price matches, then the most plan or
+`subscription_id` matches, then the fewest rows left unpaid, then the fewest
+`HIGH` findings, then the fewest unknown extra-seat amounts, then the smallest
+known extra-seat leak. Findings are counted per app row here, before findings that
+share a cause are combined into one, so the number of `HIGH` findings in the report
+is not guaranteed to be the minimum. When pairings tie, the IDs
+named in a finding may vary, but not the status, the number of unpaid,
+missing-access and `HIGH` findings, or the leak totals. This is exact for customers
+with up to 100 app rows and 100 subscription items, ended ones included; larger
+customers may be paired without comparing seats, which keeps the unpaid count but
+can add avoidable seat or missing-access findings.
+
 **Privacy**
 
 The JSON decoder discards email, name, phone, address, card, token and unknown
@@ -110,6 +134,45 @@ plan names, and treat reports as internal data.
 - Supply `--price-map` or include `price_id` in your app-state file whenever a
   customer can hold multiple plans or add-ons; without price-to-plan mapping,
   BillingGuard cannot distinguish separate plans by `plan_key` alone.
+  - If the granted plan has known prices but the active subscription uses a
+    price missing from the map, the report is `FAIL` (`PLAN_OR_SEAT_MISMATCH`,
+    `HIGH`) and names that price; customers with this cause are combined into one
+    finding. It may be a legacy price of the same plan, so this is not reported
+    as non-payment. Map every price you have sold,
+    including legacy prices.
+  - Without such evidence, customers who also have a past or overdue
+    subscription at another price are combined into one `WARN`. A customer with
+    a single active subscription and no conflicting history stays `PASS`, even
+    though the plan itself was not verified.
+  - Rows with neither `plan_key` nor `price_id` cannot show which product they
+    grant. If such a customer also has a past or overdue subscription at another
+    price, the report is one combined `WARN` that asks you to export one of them.
+    A customer who returned at the same price, or to the same mapped plan, stays
+    `PASS`.
+  - An app-state `subscription_id` is trusted as proof of the link, so an
+    unmapped price on that subscription is not reported by itself.
+- Leak amounts are shown as unknown (`unpriced` in text, `null` in JSON) when
+  there is no evidence for one price. Examples are a price ID listed with
+  different amounts, or a row without plan or price for a customer with several
+  past prices. Each past subscription is counted for one row only. Where the
+  pairing is exact, a past subscription with a known amount is used before one
+  without that fits equally well.
+- A subscription item that appears twice in the snapshot, as in overlapping
+  exports, is counted once. If the records of a subscription disagree, the report
+  is at least `WARN`, and a warning lists these subscriptions. The result for them
+  may be incomplete: export the Stripe data again in one run. Until then:
+  - Each item list is one copy, and all flat rows of the subscription together are
+    another. An item counts as current only if every copy has it with the same
+    customer, price and plan. Otherwise it counts as ended.
+  - The least favourable status in any record applies to the whole subscription,
+    and the lowest quantity to each item. Amounts that differ are unknown.
+  - Flat rows with different prices and no `si_...` item ID are read as different
+    items of one subscription, not as a conflict.
+- Custom price IDs may contain spaces, `/`, `:` and non-Latin text such as
+  Japanese. API keys, webhook signing secrets (`whsec_...`, also in item IDs), control characters,
+  line breaks, values containing `@` and values over 255 characters are rejected. Text output quotes IDs that contain
+  spaces or punctuation and escapes `"` as `\"`. JSON `price_id` fields keep the
+  exact value.
 - Matching `past_due` subscriptions by themselves report `WARN` (so
   `--fail-on-drift` does not fail CI solely for subscriptions in dunning), while
   seat overages or mismatched plans/prices still report `FAIL`.
@@ -158,9 +221,12 @@ Webhook 設定、価格、クーポンを点検します。`--app-state` を省�
 billingguard-audit --stripe-cli --live --app-state entitlements.json
 ```
 
-`customer_id` と `status` を含む JSON 配列または CSV を指定します。`plan_key` と
-`seats` を追加するとプランと席数も比較できます。空の配列は権限を持つ利用者が
-いないことを意味します。
+`customer_id` と `status` を含む JSON 配列または CSV を指定します。`plan_key` または
+`price_id` と、`seats` を追加するとプランと席数も比較できます。空の配列は権限を持つ
+利用者がいないことを意味します。
+
+`--price-map` は価格 ID とアプリのプラン名を対応付けます。JSON ファイルのほか、
+`--price-map '{"price_pro":"pro"}'` のように JSON を直接指定できます。
 
 `billingguard/templates/` のエクスポート用テンプレートをスキーマに合わせてください。
 CSV には `postgres_entitlements.sql` または `supabase_entitlements.sql` を使います。
@@ -200,6 +266,20 @@ billingguard-audit --stripe-key-env STRIPE_READONLY_KEY \
 （`WARN`）として報告し、売上漏れ計上や即時停止の案内は行いません。別プラン／アドオンの
 不一致や超過席数がある場合は、引き続き `HIGH`/`CRITICAL`（`FAIL`）として検出します。
 
+`subscription_id` による明示的な紐付け、同じ `price_id`、または対応表で同じプランで
+あれば一致とみなします。一致した契約の価格が変わっている場合（月額から年額への変更など）は、
+猶予期間に加えて `PLAN_OR_SEAT_MISMATCH`（`HIGH`、`FAIL`）も報告します。
+
+**行と契約の対応付け**
+
+アプリ状態の各行は現在の契約アイテム1件までと対応付け、価格の完全一致、プランまたは
+`subscription_id` の一致、契約のない行の少なさ、`HIGH` の検出の少なさ、金額不明の超過席数の少なさ、
+金額が分かる超過席数の漏れ額の少なさの順に、最も良い組み合わせを選びます。検出は、同じ原因のものを1件に
+まとめる前に行ごとに数えるため、レポートの `HIGH` の件数が最小になるとは限りません。同じ条件の組み合わせが複数ある場合、検出に表示される ID は変わり得ますが、判定、
+未払い・権限なし・`HIGH` の件数、漏れ額の合計は変わりません。この結果は、100行と契約アイテム100件（終了した
+契約を含む）までの顧客では厳密です。それより大きい顧客では席数を比較せずに対応付けることがあり、
+未払いの件数は変わりませんが、避けられるはずの席数や権限なしの検出が出ることがあります。
+
 **プライバシー**
 
 メール、氏名、電話番号、住所、カード情報、トークンなど、許可リストにない項目は
@@ -221,6 +301,34 @@ JSON のデコード時に破棄するため、レポートに氏名、メール
 - 1人の顧客が複数のプランやアドオンを契約し得る環境では、`--price-map` を指定するか
   アプリ状態に `price_id` を含めてください。価格とプランの対応表がない場合、`plan_key`
   だけでは別プラン・アドオンを区別できません。
+  - 付与したプランの価格が分かっていて、有効な契約の価格が対応表にない場合は、その価格を
+    示して `FAIL`（`PLAN_OR_SEAT_MISMATCH`、`HIGH`）とします。同じ原因の顧客は1件に
+    まとめます。同じプランの旧価格の
+    可能性があるため、未払いとは断定しません。旧価格を含め、販売したすべての価格を対応表に
+    登録してください。
+  - そのような根拠がなく、別価格の過去または支払い遅延の契約もある顧客は、1件の `WARN` に
+    まとめて報告します。有効な契約が1件だけで矛盾する履歴がない顧客は、プラン自体を確認
+    できていなくても `PASS` のままです。
+  - `plan_key` も `price_id` もない行からは、どの商品の権限かを判断できません。その顧客に
+    別価格の過去または支払い遅延の契約もある場合は、どちらかの出力を求める1件の `WARN` に
+    まとめます。同じ価格、または対応表で同じプランに戻った顧客は `PASS` のままです。
+  - アプリ状態の `subscription_id` は紐付けの証拠として扱うため、その契約の価格が対応表に
+    ないだけでは報告しません。
+- 価格を1つに特定できる証拠がない場合、漏れ額は不明（テキストでは「金額不明」、JSON では
+  `null`）とします。同じ価格 ID に異なる金額がある場合や、プランも価格もない行の顧客に
+  複数の過去価格がある場合などです。過去の契約は、それぞれ1行分だけに計上します。対応付けが
+  厳密な範囲では、行に同じ程度当てはまる過去の契約のうち、金額が分かるものを優先します。
+- 出力範囲の重複などでスナップショットに2回現れる契約アイテムは、1件として数えます。同じ契約の
+  記録が食い違う場合、判定は `WARN` 以上になり、該当する契約を警告に表示します。これらの契約の
+  結果は不完全な可能性があるため、Stripe のデータを1回で出力し直してください。それまでは次のように扱います。
+  - アイテム一覧はそれぞれ1つの写し、同じ契約の一覧形式でない行は全体で1つの写しとします。すべての写しに
+    同じ顧客・価格・プランで含まれるアイテムだけを現在のものとし、それ以外は終了したものとして扱います。
+  - 契約全体に、記録の中で最も不利な状態を適用し、各アイテムには最も少ない数量を使います。食い違う金額は
+    不明とします。
+  - 価格が異なり `si_...` のアイテム ID がない行は、食い違いではなく、1つの契約の別々のアイテムとみなします。
+- 独自の価格 ID には、空白、`/`、`:`、日本語などの文字を使えます。API キー、
+  Webhook の署名シークレット（`whsec_...`、アイテム ID も対象）、制御文字、改行、`@` を含む値、255文字を超える値は拒否します。テキスト出力では、空白や
+  記号を含む ID を引用符で囲み、`"` を `\"` と表示します。JSON の `price_id` は元の値のままです。
 - プラン・価格が一致する `past_due` 契約単独では `WARN` として報告するため、督促中
   であることだけで `--fail-on-drift` が CI を失敗させることはありません（超過席数や
   別プラン不一致がある場合は `FAIL` になります）。
