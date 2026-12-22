@@ -3,6 +3,12 @@
 BillingGuard checks Stripe billing settings and application access locally.
 It only reads Stripe data. It never sends your audit to a BillingGuard server.
 
+- **PyPI**: https://pypi.org/project/billingguard-audit/ (`pip install billingguard-audit`)
+- **Interactive Browser Demo & Overview**: https://billingguard.algomixai.com/
+- **Zero runtime dependencies**: Python 3.10+ stdlib only, MIT license
+
+![BillingGuard Audit CLI demo output](https://raw.githubusercontent.com/algomix-ai/billingguard-audit/main/docs/screenshots/demo-audit.png)
+
 ## Quickstart | クイックスタート
 
 ### EN

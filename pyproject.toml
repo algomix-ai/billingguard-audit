@@ -23,6 +23,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://billingguard.algomixai.com/"
+Repository = "https://github.com/algomix-ai/billingguard-audit"
+Issues = "https://github.com/algomix-ai/billingguard-audit/issues"
 Documentation = "https://billingguard.algomixai.com/support"
 Support = "https://billingguard.algomixai.com/support"
 
